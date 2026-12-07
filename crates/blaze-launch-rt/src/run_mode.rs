@@ -43,7 +43,7 @@
 //! ([`EhError::NoPersonality`]; run_mode/personality.rs); an outside name the run's binder
 //! does not bind, naming the record, the symbol and the name ([`RunModeError::Outside`]); an
 //! entry form none of `unit`, `c-main`, `hosted` and `comptime` ([`Start::parse`]); run
-//! mode on x86-64 (code records are AArch64). A parent's `Failed` stops the program with
+//! mode off arm64 and x86-64 Linux. A parent's `Failed` stops the program with
 //! [`STOPPED`] (D86) naming the function.
 //!
 //! **C names** (THE BINDER SEAM, run_mode/bind.rs): a record's `Space::Outside` target, from a
@@ -2986,7 +2986,8 @@ pub struct NativeMemory<'a, B: Bind> {
     /// observe two different `__dso_handle` values.
     lazy_native_pending: bool,
     /// Shared veneers for `observe::hook_entry`, `observe::span_entry`, and `observe::alloc_entry`
-    /// (reachable within ±128 MiB from every observe stub placed in the code area).
+    /// (reachable within ±128 MiB from every observe stub placed in the code area); on x86-64,
+    /// whose stubs jump through an absolute word, the entries' own addresses.
     hook_veneer: u64,
     span_veneer: u64,
     alloc_veneer: u64,
@@ -3064,7 +3065,14 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             next += crate::observe::VENEER;
             ((base + hv_off) as u64, (base + sv_off) as u64, (base + av_off) as u64)
         };
-        #[cfg(not(target_arch = "aarch64"))]
+        // x86-64 stubs jump through an absolute word: the entries themselves, no veneer.
+        #[cfg(target_arch = "x86_64")]
+        let (hook_veneer, span_veneer, alloc_veneer) = (
+            crate::observe::hook_entry as *const () as usize as u64,
+            crate::observe::span_entry as *const () as usize as u64,
+            crate::observe::alloc_entry as *const () as usize as u64,
+        );
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let (hook_veneer, span_veneer, alloc_veneer) = (0u64, 0u64, 0u64);
         let hot_next = layout.hot;
         let at = |offset: usize| (base + offset) as u64;
@@ -3350,11 +3358,6 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     stub_at[slot.index()] = at;
                     Ok(at)
                 }
-                #[cfg(target_arch = "x86_64")]
-                ObserveKind::Hook | ObserveKind::Span | ObserveKind::Alloc(_) | ObserveKind::Mark => {
-                    Err(RunModeError::NotBuilt { what: "hook, span, alloc and mark observe stubs on x86-64" })
-                }
-                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Hook => {
                     let at = self.reserve(crate::observe::HOOK_STUB, 8)?;
                     let bytes = crate::observe::hook_stub_slot(at, self.hook_veneer, slot.0, 0)
@@ -3364,7 +3367,6 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Span => {
                     let at = self.reserve(crate::observe::SPAN_STUB, 8)?;
                     let bytes = crate::observe::span_stub(at, self.span_veneer, slot.0, 0)
@@ -3374,7 +3376,6 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Alloc(ak) => {
                     let at = self.reserve(crate::observe::ALLOC_STUB, 8)?;
                     let bytes = crate::observe::alloc_stub(at, self.alloc_veneer, ak, 0)
@@ -3384,7 +3385,6 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Mark => Err(RunModeError::NotBuilt {
                     what: "mark observe stubs in run_mode (use Count, Hook, Span, or Alloc)",
                 }),
