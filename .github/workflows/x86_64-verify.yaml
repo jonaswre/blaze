@@ -40,7 +40,8 @@ jobs:
       - name: AArch64 observe stubs, fault report and signal constants (no regression)
         run: |
           set -euo pipefail
-          timeout -k 30 7200 blaze test -p blaze-launch-rt --lib --remote-cache https://pkg.ix.dev -- observe fault_report
+          timeout -k 30 7200 blaze test -p blaze-launch-rt --lib --remote-cache https://pkg.ix.dev -- observe
+          timeout -k 30 1800 blaze test -p blaze-launch-rt --lib --remote-cache https://pkg.ix.dev -- fault_report
           timeout -k 30 1800 blaze test -p blaze-sys --lib --remote-cache https://pkg.ix.dev -- signal
       - name: x86-64 emitter and libm lowering tests
         run: |
