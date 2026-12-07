@@ -1762,7 +1762,10 @@ fn match_ieee_libm(raw_name: &str, machine: Machine) -> Option<LibmOp> {
     };
     let supported = match machine.arch {
         Arch::Arm64 => true,
-        Arch::X86_64 => candidate.op == Op::Fma && (machine.features & Machine::FMA) != 0,
+        // blaze-emit's x86-64 opt emits every one on baseline SSE2 (`sqrts`, sign-mask
+        // `pand`/`pxor`, the exact `cvt`-and-back rounding sequences; SSE4.1 `rounds` where the
+        // machine has it) but `Fma`, which needs the FMA unit.
+        Arch::X86_64 => candidate.op != Op::Fma || (machine.features & Machine::FMA) != 0,
         Arch::Nvptx64 | Arch::Amdgpu => false,
     };
     if supported { Some(candidate) } else { None }
@@ -2694,7 +2697,7 @@ mod tests {
     }
 
     #[test]
-    fn lowers_call_unary_ieee_libm_ops_on_arm64() {
+    fn lowers_call_unary_ieee_libm_ops_on_arm64_and_baseline_x86_64() {
         let alloc = blaze_own::testing::heap().alloc();
         let cases = [
             ("sqrtf", Ty::F32, Op::Sqrt),
@@ -2713,10 +2716,10 @@ mod tests {
             ("roundf", Ty::F32, Op::Fround),
             ("round", Ty::F64, Op::Fround),
         ];
-        for (name, ty, expected_op) in cases {
+        for (machine, (name, ty, expected_op)) in [arm64_machine(), x64_machine(0)].into_iter().flat_map(|m| cases.map(|c| (m, c))) {
             let mut built = build_c_call_fn(name, &[ty], ty, Variadic::No, alloc);
-            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
-            assert!(lowered, "{name} should lower");
+            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, machine) };
+            assert!(lowered, "{name} should lower on {:?}", machine.arch);
             verify(built.func.view()).expect("lowered unary libm LIR must verify");
 
             let view = built.func.view();
@@ -2834,7 +2837,7 @@ mod tests {
             );
         }
 
-        // x86-64 gating: `Op::Fma` requires `Machine::FMA`; `Op::Sqrt` is unsupported on x86-64 opt.
+        // x86-64 gating: `Op::Fma` requires `Machine::FMA` (the unary ops lower on baseline x86-64).
         let mut fma_no_feat = build_c_call_fn("fmaf", &[Ty::F32, Ty::F32, Ty::F32], Ty::F32, Variadic::No, alloc);
         let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut fma_no_feat, x64_machine(0)) };
         assert!(!lowered);
@@ -2843,10 +2846,6 @@ mod tests {
         let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut fma_with_feat, x64_machine(Machine::FMA)) };
         assert!(lowered);
         verify(fma_with_feat.func.view()).expect("x86-64 FMA lowered LIR must verify");
-
-        let mut sqrt_x64 = build_c_call_fn("sqrtf", &[Ty::F32], Ty::F32, Variadic::No, alloc);
-        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut sqrt_x64, x64_machine(Machine::FMA | Machine::AVX2)) };
-        assert!(!lowered);
     }
 
     fn build_straight_line_fn(is_cold: bool, alloc: Alloc<'static>) -> blaze_lir::Func<Alloc<'static>> {
