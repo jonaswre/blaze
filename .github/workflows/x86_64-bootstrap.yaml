@@ -77,8 +77,14 @@ jobs:
           setup-blaze: "false"
           cache-store: "false"
           save-store: "false"
-      - name: This tree's toolchain shelf (and the x86-64 sysroot)
-        run: bash .github/scripts/release-build.sh prepare
+      # The shelf stage 1 and the seed pin (`crates/blaze-toolchain/PINNED`, 181509ff..) is the one
+      # cut from upstream main 713715096: this branch's workspace crates the shelf packs moved, and
+      # its PINNED was not refreshed (that is a release's chore), so the cut is of that tree.
+      - name: The pinned toolchain shelf (and the x86-64 sysroot)
+        run: |
+          set -euo pipefail
+          git worktree add -q "$RUNNER_TEMP/pinned-tree" 713715096
+          (cd "$RUNNER_TEMP/pinned-tree" && bash "$GITHUB_WORKSPACE/.github/scripts/release-build.sh" prepare)
       - uses: actions/download-artifact@v8
         with:
           name: stage1-blaze-aarch64
