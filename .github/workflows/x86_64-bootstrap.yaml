@@ -1,7 +1,11 @@
 # Cross-build a native x86-64 Linux blaze (blaze-cli + blaze-launcher) from the pinned aarch64
-# stage-0 on one arm64 runner: the seed for an x86-64 host when no x86-64 release exists.
+# stage-0 on arm64 runners: the seed for an x86-64 host when no x86-64 release exists.
 # Bootstrap hop only (build-and-test, "Bootstrap hops only"); the release workflow stays the one
 # home for published binaries. Cheapest falsifier first: the ~10 s fact-shim canary, then the CLI.
+#
+# Bounds: a cold AOT `blaze-cli` for x86-64 compiles ~676k functions at ~49/s on a 4-core hosted
+# runner's 3 code workers (run 47935048329: 652k done at 4.2 h), so the build step gets 340 min
+# of the 360-min hosted job ceiling, and the launcher builds on its own runner in parallel.
 name: x86_64-bootstrap
 
 on:
@@ -15,8 +19,19 @@ permissions:
 
 jobs:
   cross-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: blaze-cli
+            bin: blaze
+            canary: true
+          - package: blaze-launcher
+            bin: blaze-launcher
+            canary: false
+    name: cross-build ${{ matrix.bin }}
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 350
+    timeout-minutes: 360
     env:
       TARGET: x86_64-unknown-linux-gnu
       BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU: /usr/x86_64-linux-gnu
@@ -38,21 +53,22 @@ jobs:
       - name: Warm the x86-64 standard library
         run: timeout -k 30 1800 blaze warm-toolchain --target "$TARGET" --stats
       - name: Canary (blaze-fact-shim, x86-64)
+        if: matrix.canary
         run: |
           set -euo pipefail
           mkdir -p out
           timeout -k 30 1200 blaze build --aot-experimental --target "$TARGET" -p blaze-fact-shim --bin blaze-fact-shim -o out/blaze-fact-shim --remote-cache https://pkg.ix.dev --stats
           readelf -h out/blaze-fact-shim | grep -q X86-64
-      - name: Cross-build blaze and blaze-launcher (x86-64)
+      - name: Cross-build ${{ matrix.bin }} (x86-64)
         run: |
           set -euo pipefail
-          timeout -k 30 15000 blaze build --aot-experimental --target "$TARGET" -p blaze-cli --bin blaze -o out/blaze --remote-cache https://pkg.ix.dev --stats
-          timeout -k 30 3600 blaze build --aot-experimental --target "$TARGET" -p blaze-launcher --bin blaze-launcher -o out/blaze-launcher --remote-cache https://pkg.ix.dev --stats
-          for b in out/blaze out/blaze-launcher; do readelf -h "$b" | grep -q X86-64; done
-          (cd out && sha256sum blaze blaze-launcher blaze-fact-shim > SHA256SUMS)
+          mkdir -p out
+          timeout -k 30 20400 blaze build --aot-experimental --target "$TARGET" -p ${{ matrix.package }} --bin ${{ matrix.bin }} -o out/${{ matrix.bin }} --remote-cache https://pkg.ix.dev --stats
+          readelf -h out/${{ matrix.bin }} | grep -q X86-64
+          (cd out && sha256sum * > SHA256SUMS.${{ matrix.bin }})
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: blaze-x86_64-unknown-linux-gnu
+          name: ${{ matrix.bin }}-x86_64-unknown-linux-gnu
           path: out/
           if-no-files-found: warn
