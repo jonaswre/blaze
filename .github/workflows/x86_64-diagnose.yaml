@@ -1,0 +1,70 @@
+# Fork-only diagnosis: stage 1 (this tree's blaze, run 47984078182's artifact) refuses libc
+# 0.2.191's build script as a host native module ("`size_of` reads SizedTypeProperties::SIZE ...
+# no impl ... for the type Foreign(..)", run 48026898792). Build one tiny program depending only
+# on that libc with stage 0 and with stage 1, verbose, to see which one refuses and what it names.
+name: x86_64-diagnose
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [x86-64/support]
+    paths: ['.github/workflows/x86_64-diagnose.yaml']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  libc-build-script:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 100
+      - uses: ./.github/actions/blaze
+        with:
+          need-clang: "true"
+          warm-toolchain: "false"
+          cache-store: "false"
+          save-store: "false"
+      - name: A program depending only on libc 0.2.191
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/p"
+          mkdir -p "$p/src"
+          printf '[package]\nname = "p"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nlibc = "=0.2.191"\n' > "$p/Cargo.toml"
+          printf 'fn main() {\n    let pid = unsafe { libc::getpid() };\n    println!("pid {}", pid > 0);\n}\n' > "$p/src/main.rs"
+      - name: Stage 0 builds it
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP/p"
+          timeout -k 30 1800 blaze build --aot-experimental --allow-unsafe -v -o out0 2>&1 | tail -60
+          ./out0
+      - uses: ./.github/actions/script
+        with:
+          job: release
+          setup-blaze: "false"
+          cache-store: "false"
+          save-store: "false"
+      - name: The pinned toolchain shelf
+        run: |
+          set -euo pipefail
+          git worktree add -q "$RUNNER_TEMP/pinned-tree" 713715096
+          (cd "$RUNNER_TEMP/pinned-tree" && RELEASE_TARGETS=aarch64-unknown-linux-gnu bash "$GITHUB_WORKSPACE/.github/scripts/release-build.sh" prepare)
+      - uses: actions/download-artifact@v8
+        with:
+          name: stage1-blaze-aarch64
+          path: ${{ runner.temp }}/stage1
+          run-id: "47984078182"
+          github-token: ${{ github.token }}
+      - name: Stage 1 builds it
+        run: |
+          set -euo pipefail
+          chmod 755 "$RUNNER_TEMP/stage1/blaze"
+          real=$(readlink -f "$(command -v blaze)")
+          cp "$RUNNER_TEMP/stage1/blaze" "$real"
+          blaze version
+          cd "$RUNNER_TEMP/p"
+          timeout -k 30 1800 blaze build --aot-experimental --allow-unsafe -v -o out1 2>&1 | tail -80
+          ./out1
