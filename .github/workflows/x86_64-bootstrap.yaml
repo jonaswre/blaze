@@ -4,10 +4,14 @@
 #
 # Two stages. The pinned aarch64 stage-0 cannot build the seed's own source for x86-64 (the
 # launcher and blaze-comptime-sys define C-variadic functions, `open`/`execl*`/`fcntl`, whose
-# SysV64 `va_list` only this tree's blaze lowers), so stage 0 builds this tree's blaze for the
-# arm64 host (stage 1) and stage 1 cross-builds. Stage 1 is AOT, not `blaze run`: under stage 0's
-# launcher a program's Rust `.init_array` statics are not called on Linux, so bstd's start block
-# never learns the command line (run 47979915355); an AOT binary starts through glibc.
+# SysV64 `va_list` only this tree's blaze lowers), so stage 0 built this tree's blaze for the
+# arm64 host (stage 1, AOT: under stage 0's launcher a program's Rust `.init_array` statics are
+# not called on Linux, so a JIT stage 1 cannot read its argv, run 47979915355) and stage 1
+# cross-builds with this tree's own toolchain shelf (`release-build.sh prepare`, as a release).
+#
+# Stage 1 is the artifact of run 47984078182, built from 287572665 in 4.7 h: TRIPWIRE, the
+# compiler's sources here must equal that commit's (only workflows, tests and docs moved since);
+# a change to them fails this job and needs a new stage 1.
 #
 # Bounds: a cold AOT `blaze-cli` compiles ~676k functions at ~49/s on a 4-core hosted runner's 3
 # code workers (run 47935048329: 652k at 4.2 h), so each build gets 330 min of the 360-min
@@ -22,38 +26,14 @@ on:
 
 permissions:
   contents: read
+  actions: read
+
+env:
+  STAGE1_RUN: "47984078182"
+  STAGE1_COMMIT: "287572665"
 
 jobs:
-  stage1:
-    name: stage 1 (this tree's blaze, arm64 AOT)
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 360
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-      - uses: ./.github/actions/blaze
-        with:
-          need-clang: "true"
-          warm-toolchain: "false"
-          cache-store: "false"
-          save-store: "false"
-      - name: Build stage 1
-        run: |
-          set -euo pipefail
-          mkdir -p stage1
-          timeout -k 30 19800 blaze build --aot-experimental -p blaze-cli --bin blaze -o stage1/blaze --remote-cache https://pkg.ix.dev --stats
-          readelf -h stage1/blaze | grep -q AArch64
-          stage1/blaze version
-      - uses: actions/upload-artifact@v7
-        with:
-          name: stage1-blaze-aarch64
-          path: stage1/blaze
-          if-no-files-found: error
-          compression-level: 1
-
   cross-build:
-    needs: stage1
     strategy:
       fail-fast: false
       matrix:
@@ -69,21 +49,42 @@ jobs:
     timeout-minutes: 360
     env:
       TARGET: x86_64-unknown-linux-gnu
+      RELEASE_TARGETS: x86_64-unknown-linux-gnu
       BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU: /usr/x86_64-linux-gnu
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          fetch-depth: 100
+      - name: Tripwire - the compiler's sources are stage 1's
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet "$STAGE1_COMMIT" HEAD -- crates library vendor Cargo.toml Cargo.lock pins \
+            ':(exclude)crates/**/tests.rs' ':(exclude)crates/**/*_tests.rs'; then
+            git diff --stat "$STAGE1_COMMIT" HEAD -- crates library vendor Cargo.toml Cargo.lock pins \
+              ':(exclude)crates/**/tests.rs' ':(exclude)crates/**/*_tests.rs'
+            echo "::error::the compiler changed since stage 1 ($STAGE1_COMMIT, run $STAGE1_RUN): build a new stage 1 and repin"
+            exit 1
+          fi
       - uses: ./.github/actions/blaze
         with:
           need-clang: "true"
           warm-toolchain: "false"
           cache-store: "false"
           save-store: "false"
+      - uses: ./.github/actions/script
+        with:
+          job: release
+          setup-blaze: "false"
+          cache-store: "false"
+          save-store: "false"
+      - name: This tree's toolchain shelf (and the x86-64 sysroot)
+        run: bash .github/scripts/release-build.sh prepare
       - uses: actions/download-artifact@v8
         with:
           name: stage1-blaze-aarch64
           path: ${{ runner.temp }}/stage1
+          run-id: ${{ env.STAGE1_RUN }}
+          github-token: ${{ github.token }}
       - name: Put stage 1 in place of stage 0
         run: |
           set -euo pipefail
@@ -91,11 +92,6 @@ jobs:
           real=$(readlink -f "$(command -v blaze)")
           cp "$RUNNER_TEMP/stage1/blaze" "$real"
           blaze version
-      - name: Install the x86-64 cross sysroot
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends libc6-dev-amd64-cross xz-utils
       - name: Warm the x86-64 standard library (stage 1)
         run: timeout -k 30 3600 blaze warm-toolchain --target "$TARGET" --stats
       - name: Canary (blaze-fact-shim, x86-64, stage 1)
@@ -118,3 +114,9 @@ jobs:
           name: ${{ matrix.bin }}-x86_64-unknown-linux-gnu
           path: out/
           if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        if: matrix.canary
+        with:
+          name: toolchain-shelf
+          path: ${{ runner.temp }}/toolchain-shelf
+          if-no-files-found: error
