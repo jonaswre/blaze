@@ -1,0 +1,50 @@
+# Fork-side check of x86-64 changes on what an x86-64 host cannot run: the AArch64 side of the
+# code they share (observe stubs, fault reports, signal constants) and the host-independent
+# x86-64 encoding and lowering tests, with the pinned aarch64 stage-0. x86-64 itself is checked
+# and run natively with the seed x86_64-bootstrap.yaml builds. A cold store on a 4-core runner
+# checks ~20 bodies a second (a cold x86-64 `blaze check` of these crates took >40 min), so the
+# bounds are sized for that.
+name: x86_64-verify
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [x86-64/baseline]
+    paths:
+      - 'crates/blaze-emit/**'
+      - 'crates/blaze-ladder/**'
+      - 'crates/blaze-launch-rt/**'
+      - 'crates/blaze-sys/**'
+      - '.github/workflows/x86_64-verify.yaml'
+
+concurrency:
+  group: x86_64-verify-baseline
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - uses: ./.github/actions/blaze
+        with:
+          need-clang: "true"
+          cache-store: "false"
+          save-store: "false"
+      - name: AArch64 observe stubs, fault report and signal constants (no regression)
+        run: |
+          set -euo pipefail
+          timeout -k 30 7200 blaze test -p blaze-launch-rt --lib --remote-cache https://pkg.ix.dev -- observe
+          timeout -k 30 1800 blaze test -p blaze-launch-rt --lib --remote-cache https://pkg.ix.dev -- fault_report
+          timeout -k 30 1800 blaze test -p blaze-sys --lib --remote-cache https://pkg.ix.dev -- signal
+      - name: x86-64 emitter and libm lowering tests
+        run: |
+          set -euo pipefail
+          timeout -k 30 7200 blaze test -p blaze-emit --lib --remote-cache https://pkg.ix.dev -- opt::x86_64
+          timeout -k 30 3600 blaze test -p blaze-ladder --lib --remote-cache https://pkg.ix.dev -- export_lto
