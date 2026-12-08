@@ -598,7 +598,7 @@ fn x64_i128_ops_match_evaluator() {
             }
             Kind::Op(op) | Kind::RotConst(op, _) => {
                 let amount = match *kind {
-                    Kind::RotConst(_, k) => b.iconst(Ty::I128, k),
+                    Kind::RotConst(_, k) => b.iconst(Ty::I128, u128::from(k)),
                     _ if matches!(op, Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr) => wy,
                     _ => c,
                 };
