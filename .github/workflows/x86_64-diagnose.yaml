@@ -35,6 +35,25 @@ jobs:
           mkdir -p "$p/src"
           printf '[package]\nname = "p"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nlibc = "=0.2.191"\n' > "$p/Cargo.toml"
           printf 'fn main() {\n    let pid = unsafe { libc::getpid() };\n    println!("pid {}", pid > 0);\n}\n' > "$p/src/main.rs"
+          # The lock entry is the workspace's own (Cargo.lock: libc 0.2.191's checksum).
+          cat > "$p/Cargo.lock" <<'EOF'
+          version = 4
+
+          [[package]]
+          name = "libc"
+          version = "0.2.191"
+          source = "registry+https://github.com/rust-lang/crates.io-index"
+          checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+          [[package]]
+          name = "p"
+          version = "0.1.0"
+          dependencies = [
+           "libc",
+          ]
+          EOF
+          sed -i 's/^          //' "$p/Cargo.lock"
+          cat "$p/Cargo.lock"
       - name: Stage 0 builds it
         continue-on-error: true
         run: |
