@@ -4195,9 +4195,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             let va_id = self.ls_of(g).map_err(sig_err)?;
             let l = *self.ls.get(va_id);
             let Some(va_kind) = intrinsics::va_list_kind(l) else {
-                return Err(BuildError::UnsupportedSig {
-                    what: "a C-variadic definition whose `VaList` layout is neither a single pointer nor an AAPCS64 register save area",
-                });
+                return Err(BuildError::UnsupportedSig { what: intrinsics::VA_LIST_LAYOUT_REFUSED });
             };
             let v = match va_kind {
                 intrinsics::VaListKind::Ptr => {
@@ -4214,11 +4212,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                         _ => return Err(malformed("a pointer-sized `VaList` with a non-pointer representation")),
                     }
                 }
-                intrinsics::VaListKind::Aapcs64 => {
+                intrinsics::VaListKind::Aapcs64 | intrinsics::VaListKind::SysV64 => {
+                    let Some(start) = va_kind.place_start() else {
+                        return Err(malformed("a register-save-area `VaList` with no place-filling `va_start`"));
+                    };
                     let at = self.temp(repr);
                     let dst = self.address(at);
                     let va_sig = self.b.sig(Conv::C, Variadic::No, &[blaze_lir::builder::Param::of(Ty::PTR)], &[]);
-                    let va_intr = self.b.intrinsic("blaze.va_start_aapcs64", va_sig);
+                    let va_intr = self.b.intrinsic(start, va_sig);
                     let _ = self.b.target_intrinsic(va_intr, &[dst]);
                     V::Place(at.0, at.1)
                 }

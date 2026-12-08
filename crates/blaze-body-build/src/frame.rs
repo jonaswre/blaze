@@ -890,9 +890,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             let va_lay = *self.lays.get(va_local.index()).ok_or(self.malformed("a C-variadic local past the frame"))?;
             let va_l = *self.layouts.get(va_lay);
             let Some(va_kind) = blaze_build::intrinsics::va_list_kind(va_l) else {
-                return Err(self.unsupported(
-                    "a C-variadic definition whose `VaList` layout is neither a single pointer nor an AAPCS64 register save area",
-                ));
+                return Err(self.unsupported(blaze_build::intrinsics::VA_LIST_LAYOUT_REFUSED));
             };
             match va_kind {
                 blaze_build::intrinsics::VaListKind::Ptr => {
@@ -901,14 +899,17 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     let va_ptr = self.b.target_intrinsic(va_intr, &[]);
                     self.put(va_local, V::One(va_ptr), va_lay)?;
                 }
-                blaze_build::intrinsics::VaListKind::Aapcs64 => {
+                blaze_build::intrinsics::VaListKind::Aapcs64 | blaze_build::intrinsics::VaListKind::SysV64 => {
+                    let Some(start) = va_kind.place_start() else {
+                        return Err(self.malformed("a register-save-area `VaList` with no place-filling `va_start`"));
+                    };
                     let held = *self.held.get(va_local.index()).ok_or(self.malformed("a C-variadic local past the frame"))?;
                     let ptr = match held {
                         Held::Slot(_) | Held::At(_) | Held::AtOff(..) => self.base(va_local)?,
-                        _ => return Err(self.malformed("an AAPCS64 `VaList` local without a stack slot")),
+                        _ => return Err(self.malformed("a register-save-area `VaList` local without a stack slot")),
                     };
                     let va_sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
-                    let va_intr = self.b.intrinsic("blaze.va_start_aapcs64", va_sig);
+                    let va_intr = self.b.intrinsic(start, va_sig);
                     let _ = self.b.target_intrinsic(va_intr, &[ptr]);
                 }
             }
