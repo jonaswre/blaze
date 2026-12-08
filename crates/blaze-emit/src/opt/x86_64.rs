@@ -11574,7 +11574,7 @@ mod tests {
             b.begin(entry);
             let a = b.param(Ty::I128);
             let n = b.param(Ty::I128);
-            let kc = b.iconst(Ty::I128, k);
+            let kc = b.iconst(Ty::I128, u128::from(k));
             let by_const = b.binary(op, Flags::NONE, a, kc);
             let by_n = b.binary(op, Flags::NONE, by_const, n);
             b.ret(&[by_n]);
