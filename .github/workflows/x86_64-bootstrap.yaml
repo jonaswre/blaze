@@ -1,0 +1,124 @@
+# Cross-build a native x86-64 Linux blaze (blaze-cli + blaze-launcher) on arm64 runners: the seed
+# for an x86-64 host when no x86-64 release exists. Bootstrap hop only (build-and-test,
+# "Bootstrap hops only"); the release workflow stays the one home for published binaries.
+#
+# This branch is the x86-64 work on release 0.20261205.0's own commit (eb4af50), the stage 0's
+# source: upstream main's front end refuses libc 0.2.191's build script as a Linux host native
+# module (`size_of` of a `Foreign` type; fork runs 48026898792, 48036750512), which stage 0
+# builds. So stage 1 is stage 0 plus the x86-64 changes, and its PINNED shelf (be51b65d..) is
+# the one the 0.20261205.0 release ships, already installed by actions/blaze.
+#
+# Two stages: stage 0 cannot lower the seed's C-variadic definitions (`open`/`execl*`/`fcntl`)
+# for x86-64; stage 1 (this branch, arm64 AOT: under stage 0's launcher a Rust `.init_array`
+# static is not called on Linux, so a JIT stage 1 cannot read its argv) cross-builds.
+#
+# Bounds: a cold AOT `blaze-cli` compiles ~676k functions at ~49/s on a 4-core hosted runner's 3
+# code workers, so each build gets 330 min of the 360-min hosted job ceiling, on its own runner.
+name: x86_64-bootstrap
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [x86-64/on-0.20261205]
+    paths: ['.github/workflows/x86_64-bootstrap.yaml']
+
+permissions:
+  contents: read
+
+jobs:
+  stage1:
+    name: stage 1 (this branch's blaze, arm64 AOT)
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - uses: ./.github/actions/blaze
+        with:
+          version: "0.20261205.0"
+          need-clang: "true"
+          warm-toolchain: "false"
+          cache-store: "false"
+          save-store: "false"
+      - name: Build stage 1
+        run: |
+          set -euo pipefail
+          mkdir -p stage1
+          timeout -k 30 19800 blaze build --aot-experimental -p blaze-cli --bin blaze -o stage1/blaze --remote-cache https://pkg.ix.dev --stats
+          readelf -h stage1/blaze | grep -q AArch64
+          stage1/blaze version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: stage1-blaze-aarch64
+          path: stage1/blaze
+          if-no-files-found: error
+          compression-level: 1
+
+  cross-build:
+    needs: stage1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: blaze-launcher
+            bin: blaze-launcher
+            canary: false
+          - package: blaze-cli
+            bin: blaze
+            canary: true
+    name: cross-build ${{ matrix.bin }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 360
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU: /usr/x86_64-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - uses: ./.github/actions/blaze
+        with:
+          version: "0.20261205.0"
+          need-clang: "true"
+          warm-toolchain: "false"
+          cache-store: "false"
+          save-store: "false"
+      - uses: actions/download-artifact@v8
+        with:
+          name: stage1-blaze-aarch64
+          path: ${{ runner.temp }}/stage1
+      - name: Put stage 1 in place of stage 0
+        run: |
+          set -euo pipefail
+          chmod 755 "$RUNNER_TEMP/stage1/blaze"
+          real=$(readlink -f "$(command -v blaze)")
+          cp "$RUNNER_TEMP/stage1/blaze" "$real"
+          blaze version
+      - name: Install the x86-64 cross sysroot
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libc6-dev-amd64-cross xz-utils
+      - name: Warm the x86-64 standard library (stage 1)
+        run: timeout -k 30 3600 blaze warm-toolchain --target "$TARGET" --stats
+      - name: Canary (blaze-fact-shim, x86-64, stage 1)
+        if: matrix.canary
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          timeout -k 30 2400 blaze build --aot-experimental --target "$TARGET" -p blaze-fact-shim --bin blaze-fact-shim -o out/blaze-fact-shim --remote-cache https://pkg.ix.dev --stats
+          readelf -h out/blaze-fact-shim | grep -q X86-64
+      - name: Cross-build ${{ matrix.bin }} (x86-64, stage 1)
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          timeout -k 30 19800 blaze build --aot-experimental --target "$TARGET" -p ${{ matrix.package }} --bin ${{ matrix.bin }} -o out/${{ matrix.bin }} --remote-cache https://pkg.ix.dev --stats
+          readelf -h out/${{ matrix.bin }} | grep -q X86-64
+          (cd out && sha256sum * > SHA256SUMS.${{ matrix.bin }})
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ matrix.bin }}-x86_64-unknown-linux-gnu
+          path: out/
+          if-no-files-found: warn

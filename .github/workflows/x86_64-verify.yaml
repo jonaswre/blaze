@@ -1,0 +1,39 @@
+# Fork-side check of the x86-64 work on release 0.20261205.0's commit: the host-independent
+# x86-64 encoding and lowering tests with stage 0 (x86-64 execution runs on the native seed).
+name: x86_64-verify
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [x86-64/on-0.20261205]
+    paths:
+      - 'crates/**'
+      - '.github/workflows/x86_64-verify.yaml'
+
+concurrency:
+  group: x86_64-verify-0205
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - uses: ./.github/actions/blaze
+        with:
+          version: "0.20261205.0"
+          need-clang: "true"
+          cache-store: "false"
+          save-store: "false"
+      - name: x86-64 emitter tests
+        run: timeout -k 30 7200 blaze test -p blaze-emit --lib --remote-cache https://pkg.ix.dev -- opt::x86_64
+      - name: SysV64 va_arg lowering test
+        run: timeout -k 30 7200 blaze test -p blaze-build --lib --remote-cache https://pkg.ix.dev -- va_arg_reads_a_sysv64_va_list_across_registers_and_overflow
+      - name: libm lowering tests
+        run: timeout -k 30 7200 blaze test -p blaze-ladder --lib --remote-cache https://pkg.ix.dev -- export_lto
