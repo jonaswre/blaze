@@ -1,13 +1,16 @@
-# Cross-build a native x86-64 Linux blaze (blaze-cli + blaze-launcher) from the pinned aarch64
-# stage-0 on arm64 runners: the seed for an x86-64 host when no x86-64 release exists.
-# Bootstrap hop only (build-and-test, "Bootstrap hops only"); the release workflow stays the one
-# home for published binaries. Cheapest falsifier first: the ~10 s fact-shim canary, then the CLI.
+# Cross-build a native x86-64 Linux blaze (blaze-cli + blaze-launcher) on arm64 runners: the seed
+# for an x86-64 host when no x86-64 release exists. Bootstrap hop only (build-and-test,
+# "Bootstrap hops only"); the release workflow stays the one home for published binaries.
+#
+# Two stages: the pinned aarch64 stage-0 cannot build the seed's own source for x86-64 (the
+# launcher and blaze-comptime-sys define C-variadic functions, `open`/`execl*`/`fcntl`, whose
+# SysV64 `va_list` only this tree's blaze lowers), so stage-0 `blaze run`s this tree's CLI
+# (stage 1, JIT on the host) and stage 1 cross-builds. Cheapest falsifier first: the fact-shim
+# canary with stage 1.
 #
 # Bounds: a cold AOT `blaze-cli` for x86-64 compiles ~676k functions at ~49/s on a 4-core hosted
-# runner's 3 code workers (run 47935048329: 652k done at 4.2 h), so the build step gets 340 min
-# of the 360-min hosted job ceiling, and the launcher builds on its own runner in parallel.
-# The launcher (and blaze-comptime-sys) define C-variadic functions (`open`, `execl*`, `fcntl`):
-# x86-64 needs the SysV64 `va_list` (blaze.va_start_sysv64) to build them at all.
+# runner's 3 code workers (run 47935048329: 652k done at 4.2 h with stage 0), so the build step
+# gets 330 min of the 360-min hosted job ceiling; the launcher builds on its own runner.
 name: x86_64-bootstrap
 
 on:
@@ -25,12 +28,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - package: blaze-cli
-            bin: blaze
-            canary: true
           - package: blaze-launcher
             bin: blaze-launcher
             canary: false
+          - package: blaze-cli
+            bin: blaze
+            canary: true
     name: cross-build ${{ matrix.bin }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 360
@@ -52,20 +55,20 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends libc6-dev-amd64-cross xz-utils
-      - name: Warm the x86-64 standard library
-        run: timeout -k 30 1800 blaze warm-toolchain --target "$TARGET" --stats
-      - name: Canary (blaze-fact-shim, x86-64)
+      - name: Stage 1 warms the x86-64 standard library
+        run: timeout -k 30 3600 blaze run -q --allow-all -p blaze-cli --bin blaze -- warm-toolchain --target "$TARGET" --stats
+      - name: Canary (blaze-fact-shim, x86-64, stage 1)
         if: matrix.canary
         run: |
           set -euo pipefail
           mkdir -p out
-          timeout -k 30 1200 blaze build --aot-experimental --target "$TARGET" -p blaze-fact-shim --bin blaze-fact-shim -o out/blaze-fact-shim --remote-cache https://pkg.ix.dev --stats
+          timeout -k 30 2400 blaze run -q --allow-all -p blaze-cli --bin blaze -- build --aot-experimental --target "$TARGET" -p blaze-fact-shim --bin blaze-fact-shim -o out/blaze-fact-shim --remote-cache https://pkg.ix.dev --stats
           readelf -h out/blaze-fact-shim | grep -q X86-64
-      - name: Cross-build ${{ matrix.bin }} (x86-64)
+      - name: Cross-build ${{ matrix.bin }} (x86-64, stage 1)
         run: |
           set -euo pipefail
           mkdir -p out
-          timeout -k 30 20400 blaze build --aot-experimental --target "$TARGET" -p ${{ matrix.package }} --bin ${{ matrix.bin }} -o out/${{ matrix.bin }} --remote-cache https://pkg.ix.dev --stats
+          timeout -k 30 19800 blaze run -q --allow-all -p blaze-cli --bin blaze -- build --aot-experimental --target "$TARGET" -p ${{ matrix.package }} --bin ${{ matrix.bin }} -o out/${{ matrix.bin }} --remote-cache https://pkg.ix.dev --stats
           readelf -h out/${{ matrix.bin }} | grep -q X86-64
           (cd out && sha256sum * > SHA256SUMS.${{ matrix.bin }})
       - uses: actions/upload-artifact@v7
