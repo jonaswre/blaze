@@ -34,20 +34,41 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: ./.github/actions/blaze
+      # The store is restored and saved (even when the build is cut short): on this base stage 1
+      # compiles ~914k functions in ~4.4 h and its link did not fit the job's ceiling (run
+      # 48041570515), so a run resumes from the records the last one kept.
+      - id: blaze-setup
+        uses: ./.github/actions/blaze
         with:
           version: "0.20261205.0"
           need-clang: "true"
           warm-toolchain: "false"
-          cache-store: "false"
-          save-store: "false"
+          cache-store: "true"
+          save-store: "true"
+          cache-scope: "stage1-0205"
       - name: Build stage 1
         run: |
           set -euo pipefail
           mkdir -p stage1
-          timeout -k 30 19800 blaze build --aot-experimental -p blaze-cli --bin blaze -o stage1/blaze --remote-cache https://pkg.ix.dev --stats
+          timeout -k 30 17400 blaze build --aot-experimental -p blaze-cli --bin blaze -o stage1/blaze --remote-cache https://pkg.ix.dev --stats
           readelf -h stage1/blaze | grep -q AArch64
           stage1/blaze version
+      - name: save the blaze store
+        if: always() && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.blaze/store
+            ~/.blaze/sources
+            ~/.blaze/proc-macro
+            ~/.blaze/build-script
+            ~/.blaze/native-code-v1
+            ~/.blaze/native-sysroot-v1
+            ~/.blaze/warm-toolchain
+            ~/.blaze/c-cache
+            ~/.blaze/sdk-answers
+            ~/.blaze/pgo
+          key: ${{ steps.blaze-setup.outputs.store-cache-key }}
       - uses: actions/upload-artifact@v7
         with:
           name: stage1-blaze-aarch64
