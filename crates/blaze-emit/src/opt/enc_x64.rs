@@ -1334,6 +1334,23 @@ pub(crate) fn shrd_ri<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg, 
     buf.extend_from_slice(&[0x0f, 0xac, modrm(3, src, dst), imm]);
 }
 
+/// `shld` (`left`) or `shrd qword ptr [rsp], src, cl` (`imm` `None`) or `..., imm8`: the
+/// double-precision shift into the word at the stack's top (`REX.W 0F A5/A4/AD/AC /r [ib]`,
+/// `[rsp]` by SIB `0x24`).
+pub(crate) fn shxd_rsp_top<A: Allocator>(buf: &mut Vec<u8, A>, left: bool, src: XReg, imm: Option<u8>) {
+    buf.push(rex(true, src, 0, RSP));
+    let opc = match (left, imm.is_some()) {
+        (true, false) => 0xa5,
+        (true, true) => 0xa4,
+        (false, false) => 0xad,
+        (false, true) => 0xac,
+    };
+    buf.extend_from_slice(&[0x0f, opc, modrm(0, src, RSP), 0x24]);
+    if let Some(imm) = imm {
+        buf.push(imm);
+    }
+}
+
 /// `adcx dst, src` (64-bit ADX dual carry-chain add using CF only: `66 REX.W 0F 38 F6 /r`).
 #[allow(dead_code)]
 pub(crate) fn adcx_rr<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {

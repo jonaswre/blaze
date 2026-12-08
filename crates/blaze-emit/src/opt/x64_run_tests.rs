@@ -542,8 +542,8 @@ fn x64_opt_matches_evaluator_across_random_lir_programs() {
 }
 
 /// Native 2-GPR `i128` operations on hardware against the evaluator on the function as built:
-/// `a = x | y << 64`, `b = y | x << 64` (for a shift, `b = y`, taken modulo 128), the result
-/// folded to one `i64` as `lo ^ hi` (a comparison zero-extended).
+/// `a = x | y << 64`, `b = y | x << 64` (for a shift or rotate, `b = y`, taken modulo 128; or a
+/// constant count), the result folded to one `i64` as `lo + 3 * hi` (a comparison zero-extended).
 #[test]
 fn x64_i128_ops_match_evaluator() {
     use blaze_lir::flags::IntCond;
@@ -551,12 +551,16 @@ fn x64_i128_ops_match_evaluator() {
     enum Kind {
         Op(Op),
         Cmp(IntCond),
+        /// A rotate by a constant count (the swap of halves and the immediates are chosen when
+        /// emitting, a path apart from the runtime count's).
+        RotConst(Op, u64),
     }
     impl core::fmt::Display for Kind {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             match self {
                 Self::Cmp(cond) => write!(f, "icmp {cond:?}"),
                 Self::Op(op) => f.write_str(op.name()),
+                Self::RotConst(op, k) => write!(f, "{} by {k}", op.name()),
             }
         }
     }
@@ -571,6 +575,17 @@ fn x64_i128_ops_match_evaluator() {
         Kind::Op(Op::Shl),
         Kind::Op(Op::Lshr),
         Kind::Op(Op::Ashr),
+        Kind::Op(Op::Rotl),
+        Kind::Op(Op::Rotr),
+        Kind::RotConst(Op::Rotl, 0),
+        Kind::RotConst(Op::Rotl, 5),
+        Kind::RotConst(Op::Rotl, 64),
+        Kind::RotConst(Op::Rotl, 70),
+        Kind::RotConst(Op::Rotl, 127),
+        Kind::RotConst(Op::Rotr, 1),
+        Kind::RotConst(Op::Rotr, 63),
+        Kind::RotConst(Op::Rotr, 64),
+        Kind::RotConst(Op::Rotr, 100),
     ];
     let mut pairs = edge_pairs(64);
     for p in [(0, 64), (u64::MAX, 63), (1, 127), (0x8000_0000_0000_0001, 65), (7, 128), (u64::MAX, 200)] {
@@ -594,12 +609,19 @@ fn x64_i128_ops_match_evaluator() {
                 let hit = b.icmp(cond, a, c);
                 b.convert(Op::Zext, Flags::NONE, Ty::I64, hit)
             }
-            Kind::Op(op) => {
-                let amount = if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) { wy } else { c };
+            Kind::Op(op) | Kind::RotConst(op, _) => {
+                let amount = match *kind {
+                    Kind::RotConst(_, k) => b.iconst(Ty::I128, k),
+                    _ if matches!(op, Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr) => wy,
+                    _ => c,
+                };
                 let r = b.binary(op, Flags::NONE, a, amount);
                 let hi = b.binary(Op::Lshr, Flags::NONE, r, sixty_four);
                 let (lo, hi) = (b.convert(Op::Trunc, Flags::NONE, Ty::I64, r), b.convert(Op::Trunc, Flags::NONE, Ty::I64, hi));
-                b.binary(Op::Xor, Flags::NONE, lo, hi)
+                // `lo + 3 * hi`, not symmetric in the halves: a missed or extra swap shows.
+                let three = b.iconst(Ty::I64, 3);
+                let hi3 = b.binary(Op::Mul, Flags::NONE, hi, three);
+                b.binary(Op::Add, Flags::NONE, lo, hi3)
             }
         };
         b.ret(&[r]);
