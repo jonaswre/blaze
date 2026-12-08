@@ -12,6 +12,7 @@ on:
     branches: [x86-64/support]
     paths:
       - 'crates/blaze-emit/**'
+      - 'crates/blaze-build/**'
       - 'crates/blaze-ladder/**'
       - 'crates/blaze-launch-rt/**'
       - 'crates/blaze-sys/**'
@@ -39,6 +40,8 @@ jobs:
           save-store: "false"
       - name: x86-64 emitter tests
         run: timeout -k 30 7200 blaze test -p blaze-emit --lib --remote-cache https://pkg.ix.dev -- opt::x86_64
+      - name: SysV64 va_arg lowering test
+        run: timeout -k 30 7200 blaze test -p blaze-build --lib --remote-cache https://pkg.ix.dev -- va_arg_reads_a_sysv64_va_list_across_registers_and_overflow
       - name: libm lowering tests
         run: timeout -k 30 7200 blaze test -p blaze-ladder --lib --remote-cache https://pkg.ix.dev -- export_lto
       # Only the constants test: on hosted runners pidfd_open is EPERM, some signal forms NoSys and

@@ -6,6 +6,8 @@
 # Bounds: a cold AOT `blaze-cli` for x86-64 compiles ~676k functions at ~49/s on a 4-core hosted
 # runner's 3 code workers (run 47935048329: 652k done at 4.2 h), so the build step gets 340 min
 # of the 360-min hosted job ceiling, and the launcher builds on its own runner in parallel.
+# The launcher (and blaze-comptime-sys) define C-variadic functions (`open`, `execl*`, `fcntl`):
+# x86-64 needs the SysV64 `va_list` (blaze.va_start_sysv64) to build them at all.
 name: x86_64-bootstrap
 
 on:
