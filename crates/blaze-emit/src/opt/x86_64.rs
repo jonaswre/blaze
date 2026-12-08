@@ -1035,6 +1035,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     | Op::Shl
                     | Op::Lshr
                     | Op::Ashr
+                    | Op::Rotl
+                    | Op::Rotr
                     | Op::Bswap
                     | Op::Bitrev
                     | Op::Clz
@@ -5458,6 +5460,79 @@ fn emit_x64_i128_inst<'a>(
                         patch_rel32(&mut code, skip, done);
                     }
                 }
+                if save_rcx {
+                    x64::pop_r64(&mut code, RCX);
+                }
+                ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            }
+        }
+        Op::Rotl | Op::Rotr => {
+            // A 128-bit rotate: the halves swap when the count's bit 6 is set (a rotate by 64),
+            // then both rotate by `count & 63` with two double-precision shifts, each reading the
+            // other half's ORIGINAL value: the low half is copied to `[rsp]` and shifted there
+            // from r11 (the high half), then r11 is shifted from r10 (still the low half).
+            let left = op == Op::Rotl;
+            let at = to_idx(at_u32(view.data, inst));
+            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+            if let Some((k_lo, _)) = extract_const_i128(&view, to_idx(rhs)) {
+                let swap = k_lo & 64 != 0;
+                let c = u8_of(k_lo & 63);
+                // Swapped halves are loaded swapped: nothing is emitted for the rotate by 64.
+                let r_lo = ctx.load_pair_half(&mut code, lhs, swap, R10, 0)?;
+                if r_lo != R10 {
+                    x64::mov_rr(&mut code, true, R10, r_lo);
+                }
+                let r_hi = ctx.load_pair_half(&mut code, lhs, !swap, R11, 0)?;
+                if r_hi != R11 {
+                    x64::mov_rr(&mut code, true, R11, r_hi);
+                }
+                if c != 0 {
+                    x64::push_r64(&mut code, R10);
+                    x64::shxd_rsp_top(&mut code, left, R11, Some(c));
+                    if left {
+                        x64::shld_ri(&mut code, R11, R10, c);
+                    } else {
+                        x64::shrd_ri(&mut code, R11, R10, c);
+                    }
+                    x64::pop_r64(&mut code, R10);
+                }
+                ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
+            } else {
+                // The count in `CL` (`shld`/`shrd` take it modulo 64), its bit 6 tested for the swap.
+                let save_rcx = !matches!(dst_loc, X64Loc::GprPair(d0, d1) if d0 == RCX || d1 == RCX);
+                if save_rcx {
+                    x64::push_r64(&mut code, RCX);
+                }
+                let sp_adj = if save_rcx { 8i32 } else { 0i32 };
+                // Load `lhs` BEFORE touching `RCX` in case either half of `lhs` lives in `RCX`.
+                let r_lo = ctx.load_pair_half(&mut code, lhs, false, R10, sp_adj)?;
+                if r_lo != R10 {
+                    x64::mov_rr(&mut code, true, R10, r_lo);
+                }
+                let r_hi = ctx.load_pair_half(&mut code, lhs, true, R11, sp_adj)?;
+                if r_hi != R11 {
+                    x64::mov_rr(&mut code, true, R11, r_hi);
+                }
+                let r_sh = ctx.load_pair_half(&mut code, rhs, false, RCX, sp_adj)?;
+                if r_sh != RCX {
+                    x64::mov_rr(&mut code, false, RCX, r_sh);
+                }
+                x64::test_ri(&mut code, false, RCX, 64);
+                let no_swap = x64::jcc_rel32(&mut code, Cc::E);
+                // xor-swap r10 and r11 (no third register is free).
+                x64::alu_rr(&mut code, true, 0x31, R10, R11);
+                x64::alu_rr(&mut code, true, 0x31, R11, R10);
+                x64::alu_rr(&mut code, true, 0x31, R10, R11);
+                let swapped = code.len();
+                patch_rel32(&mut code, no_swap, swapped);
+                x64::push_r64(&mut code, R10);
+                x64::shxd_rsp_top(&mut code, left, R11, None);
+                if left {
+                    x64::shld_cl(&mut code, R11, R10);
+                } else {
+                    x64::shrd_cl(&mut code, R11, R10);
+                }
+                x64::pop_r64(&mut code, R10);
                 if save_rcx {
                     x64::pop_r64(&mut code, RCX);
                 }
@@ -10892,6 +10967,39 @@ mod tests {
             );
             assert!(emitted.unwind_frame.is_some(), "stacked i128 function must emit frame metadata");
             assert!(emitted.frame > 0, "stacked i128 function must record nonzero frame size");
+        }
+
+        // 4b. `Rotl`/`Rotr` by a constant and by a runtime count: the low half shifted at
+        //     `[rsp]` (`shld/shrd [rsp], r11` = `4C 0F A4/A5/AC/AD 1C 24`).
+        for (op, k) in [(Op::Rotl, 70u64), (Op::Rotr, 3u64)] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::SysV64,
+                Variadic::No,
+                &[Param::of(Ty::I128), Param::of(Ty::I128)],
+                &[Param::of(Ty::I128)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let a = b.param(Ty::I128);
+            let n = b.param(Ty::I128);
+            let kc = b.iconst(Ty::I128, k);
+            let by_const = b.binary(op, Flags::NONE, a, kc);
+            let by_n = b.binary(op, Flags::NONE, by_const, n);
+            b.ret(&[by_n]);
+            let func = b.finish_checked().expect("i128 rotate LIR");
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                .unwrap_or_else(|e| panic!("i128 {op:?} emits: {e:?}"));
+            let (imm, cl) = if op == Op::Rotl { (0xa4u8, 0xa5u8) } else { (0xac, 0xad) };
+            for opc in [imm, cl] {
+                assert!(
+                    emitted.code.windows(5).any(|w| w == [0x4c, 0x0f, opc, 0x1c, 0x24]),
+                    "i128 {op:?} must shift the low half at [rsp] (0F {opc:02x}), got {:02x?}",
+                    emitted.code.as_slice()
+                );
+            }
+            assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
 
         // 5. All 10 `Icmp` predicates on `Ty::I128` (signed, unsigned, eq/ne).
